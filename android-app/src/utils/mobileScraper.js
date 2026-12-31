@@ -235,14 +235,22 @@ async function downloadImageBlob(url, timeoutMs = 15000) {
         readTimeout: timeoutMs
       });
       if (capRes.data) {
-        const base64Str = String(capRes.data);
+        let base64Str = String(capRes.data).trim();
+        let dataUrlMime = '';
+        const dataUrlMatch = base64Str.match(/^data:([^;]+);base64,(.+)$/i);
+        if (dataUrlMatch) {
+          dataUrlMime = dataUrlMatch[1];
+          base64Str = dataUrlMatch[2];
+        }
         const byteCharacters = atob(base64Str);
         const byteNumbers = new Array(byteCharacters.length);
         for (let i = 0; i < byteCharacters.length; i++) {
           byteNumbers[i] = byteCharacters.charCodeAt(i);
         }
         const byteArray = new Uint8Array(byteNumbers);
-        const mime = capRes.headers?.['content-type'] || 'image/jpeg';
+        const headers = capRes.headers || {};
+        const headerKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        const mime = dataUrlMime || (headerKey ? headers[headerKey] : '') || 'image/jpeg';
         return new Blob([byteArray], { type: mime });
       }
     } catch (e) {
@@ -402,6 +410,15 @@ async function tryDlsite(query) {
   const locales = ['ja_jp', 'zh_cn', 'en_us'];
   const sections = ['maniax', 'girls-pro', 'home', 'pro'];
 
+  const normalizeImgUrl = (val) => {
+    if (typeof val !== 'string') return null;
+    const s = val.trim();
+    if (!s) return null;
+    if (s.startsWith('http')) return s;
+    if (s.startsWith('//')) return `https:${s}`;
+    return null;
+  };
+
   const pickUrl = (obj) => {
     if (!obj || typeof obj !== 'object') return null;
     const direct =
@@ -409,8 +426,19 @@ async function tryDlsite(query) {
       obj.image_main || obj.image_main_url || obj.image || obj.image_url ||
       obj?.images?.main || obj?.images?.cover || obj?.images?.thumb || obj.work_image_main;
     if (typeof direct === 'string') {
-      if (direct.startsWith('http')) return direct;
-      if (direct.startsWith('//')) return `https:${direct}`;
+      return normalizeImgUrl(direct);
+    }
+    if (direct && typeof direct === 'object') {
+      const nested =
+        normalizeImgUrl(direct.url) ||
+        normalizeImgUrl(direct.large) ||
+        normalizeImgUrl(direct.common) ||
+        normalizeImgUrl(direct.medium) ||
+        normalizeImgUrl(direct.small);
+      if (nested) return nested;
+      if (typeof direct.relative_url === 'string' && direct.relative_url.trim()) {
+        return `https://img.dlsite.jp/${direct.relative_url.replace(/^\/+/, '')}`;
+      }
     }
     return null;
   };
@@ -423,7 +451,7 @@ async function tryDlsite(query) {
         if (!res.ok) continue;
 
         const json = await res.json();
-        const cand = json?.[workno] || json?.product || json?.work || (Array.isArray(json) ? json[0] : json);
+        const cand = (Array.isArray(json) ? json[0] : null) || json?.[workno] || json?.product || json?.work || json;
         const url = pickUrl(cand);
         if (url) {
           const maker = cand?.maker_name || cand?.circle_name || cand?.brand_name || null;
@@ -480,11 +508,13 @@ export async function scrapeGameCoverLocally(game, customSettings = null) {
   }
 
   let found = null;
+  let dlsiteTriedFirst = false;
 
   // 优先处理：若标题中包含 DLsite 番号且启用了 DLsite
   if (enabled.dlsite) {
     const hasWorkNo = candidates.some((t) => /((?:RJ|VJ|BJ|RE)\d{6,8})/i.test(String(t || '')));
     if (hasWorkNo) {
+      dlsiteTriedFirst = true;
       for (const query of candidates) {
         if (/((?:RJ|VJ|BJ|RE)\d{6,8})/i.test(String(query || ''))) {
           try {
@@ -503,7 +533,7 @@ export async function scrapeGameCoverLocally(game, customSettings = null) {
   if (!found?.url) {
     for (const query of candidates) {
       for (const p of providers) {
-        if (p.name === 'DLsite' && found) continue;
+        if (p.name === 'DLsite' && dlsiteTriedFirst) continue;
         try {
           const res = await p.fn(query);
           if (res?.url) {

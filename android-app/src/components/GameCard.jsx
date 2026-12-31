@@ -2,6 +2,7 @@ import React from 'react';
 import { Pin } from 'lucide-react';
 import { useServer } from '../contexts/ServerContext';
 import CoverImage from './CoverImage';
+import { parseTimestamp } from '../utils/cacheStorage';
 
 function GameCard({ game, viewMode = 'grid2', onSelect }) {
   const { serverUrl, token } = useServer();
@@ -16,7 +17,7 @@ function GameCard({ game, viewMode = 'grid2', onSelect }) {
       }
       return game.coverUrl;
     }
-    const version = game.updatedAt ? new Date(game.updatedAt).getTime() : '';
+    const version = parseTimestamp(game.updatedAt);
     const vParam = version ? `&v=${version}` : '';
     return `${cleanServerUrl}/api/covers/${game.id}?token=${encodeURIComponent(token || '')}${vParam}`;
   };

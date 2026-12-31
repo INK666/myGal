@@ -51,5 +51,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   resetDatabase: () => ipcRenderer.invoke('reset-database'),
   getIgnoredGamePaths: () => ipcRenderer.invoke('get-ignored-game-paths'),
   restoreIgnoredGamePaths: (paths) => ipcRenderer.invoke('restore-ignored-game-paths', paths),
-  clearIgnoredGamePaths: () => ipcRenderer.invoke('clear-ignored-game-paths')
+  clearIgnoredGamePaths: () => ipcRenderer.invoke('clear-ignored-game-paths'),
+  onLibraryChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('library-changed', handler);
+    return () => ipcRenderer.removeListener('library-changed', handler);
+  }
 });

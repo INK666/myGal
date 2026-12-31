@@ -295,7 +295,7 @@ export class ApiClient {
     const isId = typeof tagIdOrName === 'number';
     const res = await this.request(`/api/games/${gameId}/tags`, {
       method: 'POST',
-      body: JSON.stringify(isId ? { tagId: tagIdOrName } : { tagName: tagIdOrName })
+      body: JSON.stringify(isId ? { tagId: tagIdOrName } : { name: tagIdOrName, tagName: tagIdOrName })
     });
     return res.data;
   }

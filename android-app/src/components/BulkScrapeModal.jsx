@@ -93,17 +93,26 @@ export default function BulkScrapeModal({
   // 过滤目标游戏 (基于完整游戏池)
   const getTargetGames = () => {
     return gamesPool.filter((game) => {
-      // 1. 封面条件
-      if (onlyMissingCover && game.hasCover !== false && game.cover_path) {
+      // 1. 封面条件 (兼容 PC 接口返回的 hasCover 与旧版 cover_path)
+      if (onlyMissingCover && (game.hasCover === true || (game.hasCover !== false && game.cover_path))) {
         return false;
       }
-      // 2. 根目录条件
+      // 2. 根目录条件 (兼容 PC 接口返回的驼峰 rootPathIds 与下划线 root_path_ids)
       if (selectedRootPathId !== 'all') {
-        const rId = Number(selectedRootPathId);
-        if (Array.isArray(game.root_path_ids)) {
-          if (!game.root_path_ids.includes(rId)) return false;
-        } else if (Number(game.root_path_id) !== rId) {
-          return false;
+        if (selectedRootPathId === 'others') {
+          if (!(game.isManual || game.is_manual)) return false;
+        } else {
+          const rId = Number(selectedRootPathId);
+          const ids = Array.isArray(game.rootPathIds)
+            ? game.rootPathIds
+            : Array.isArray(game.root_path_ids)
+              ? game.root_path_ids
+              : null;
+          if (ids) {
+            if (!ids.map(Number).includes(rId)) return false;
+          } else if (Number(game.rootPathId ?? game.root_path_id) !== rId) {
+            return false;
+          }
         }
       }
       return true;
@@ -211,10 +220,12 @@ export default function BulkScrapeModal({
         if (res?.success && res.blob) {
           const nowIso = new Date().toISOString();
           const nowTs = Date.now();
+          let syncedVersion = nowTs;
+          let syncedUpdatedAt = nowIso;
 
-          // 1. 本地 IndexedDB 写入封面
+          // 1. 本地 IndexedDB 写入封面 (保留 600x900，避免离线重传时二次压缩变糊)
           if (serverUrl) {
-            await saveCoverBlob(serverUrl, game.id, res.blob, nowTs, token);
+            await saveCoverBlob(serverUrl, game.id, res.blob, nowTs, token, { skipCompress: true });
             await updateGameInCache(serverUrl, game.id, { hasCover: true, updatedAt: nowIso }, token);
           }
 
@@ -228,8 +239,16 @@ export default function BulkScrapeModal({
               });
               reader.readAsDataURL(res.blob);
               const dataUrl = await dataUrlPromise;
-              await api.uploadGameCover(game.id, dataUrl);
+              const uploadRes = await api.uploadGameCover(game.id, dataUrl);
               removePendingChangeForField(serverUrl, game.id, 'cover');
+              if (uploadRes?.version || uploadRes?.updatedAt) {
+                syncedVersion = uploadRes.version || nowTs;
+                syncedUpdatedAt = uploadRes.updatedAt || nowIso;
+                if (serverUrl) {
+                  await saveCoverBlob(serverUrl, game.id, res.blob, syncedVersion, token, { skipCompress: true });
+                  await updateGameInCache(serverUrl, game.id, { hasCover: true, updatedAt: syncedUpdatedAt }, token);
+                }
+              }
             } catch (upErr) {
               enqueueOfflineChange(serverUrl, {
                 gameId: game.id,

@@ -40,6 +40,18 @@ function getDb() {
   return dbPromise;
 }
 
+export const parseTimestamp = (value) => {
+  if (value === null || value === undefined || value === '') return '';
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const s = String(value).trim();
+  if (!s) return '';
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)
+    ? `${s.replace(' ', 'T')}Z`
+    : s;
+  const ts = Date.parse(normalized);
+  return Number.isFinite(ts) ? ts : '';
+};
+
 export const normalizeServerKey = (url) => {
   if (!url) return '';
   return String(url).trim().replace(/\/+$/, '').toLowerCase();
@@ -304,14 +316,15 @@ export async function compressImageBlob(blob, maxWidth = 360, maxHeight = 540, q
 
 /**
  * 保存单张封面 Blob (自动经过 WebP 移动端轻量化压缩，统一使用 Library 命名空间)
+ * @param {object} [options] 可选配置，{ skipCompress: true } 用于保留本地刮削/导入的 600x900 封面避免离线重传时二次压缩变糊
  */
-export async function saveCoverBlob(serverUrl, gameId, blob, version = null, token = '') {
+export async function saveCoverBlob(serverUrl, gameId, blob, version = null, token = '', options = {}) {
   const sKey = getLibraryStorageKey(serverUrl, token);
   if (!sKey || !gameId || !blob) return;
 
   const key = `${sKey}::${gameId}`;
   try {
-    const optimizedBlob = await compressImageBlob(blob);
+    const optimizedBlob = options?.skipCompress ? blob : await compressImageBlob(blob);
     const db = await getDb();
     const tx = db.transaction('covers', 'readwrite');
     const store = tx.objectStore('covers');
@@ -322,6 +335,10 @@ export async function saveCoverBlob(serverUrl, gameId, blob, version = null, tok
       blob: optimizedBlob,
       version: version ? String(version) : null,
       updatedAt: Date.now()
+    });
+    await new Promise((res, rej) => {
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
     });
   } catch (err) {
     console.warn('Failed to save cover blob to IndexedDB:', err);
@@ -484,13 +501,19 @@ export async function preloadOneCover(serverUrl, g, token = '') {
   if (!cleanServerUrl) return false;
   const rawServerUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
 
-  const version = g.updatedAt ? new Date(g.updatedAt).getTime() : '';
-  const vParam = version ? `&v=${version}` : '';
+  let version = parseTimestamp(g.updatedAt);
   const coverUrl = g.coverUrl
     ? (token && !g.coverUrl.includes('token=')
         ? `${g.coverUrl}${g.coverUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
         : g.coverUrl)
-    : `${rawServerUrl}/api/covers/${g.id}?thumb=1&token=${encodeURIComponent(token || '')}${vParam}`;
+    : `${rawServerUrl}/api/covers/${g.id}?thumb=1&token=${encodeURIComponent(token || '')}${version ? `&v=${version}` : ''}`;
+
+  // 优先以服务端 coverUrl 中实际携带的 ?v= 作为缓存版本号，确保与 CoverImage 一致
+  try {
+    const u = new URL(coverUrl, 'http://localhost');
+    const urlV = u.searchParams.get('v');
+    if (urlV) version = urlV;
+  } catch {}
 
   const existing = await getCoverBlobWithMeta(cleanServerUrl, g.id, token);
   const versionStr = version ? String(version) : '';

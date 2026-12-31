@@ -904,6 +904,8 @@ function App() {
     }
   };
 
+  const handleGameUpdateRef = useRef(null);
+
   const handleGameUpdate = async () => {
     if (searchQuery.trim()) {
       await searchGames();
@@ -922,6 +924,25 @@ function App() {
       }
     }
   };
+
+  handleGameUpdateRef.current = handleGameUpdate;
+
+  // 监听来自移动端 HTTP API 的数据变更（封面上传/刮削、别名、置顶、标签等），防抖自动刷新 PC 端
+  useEffect(() => {
+    if (!window.electronAPI?.onLibraryChanged) return;
+    let timer = null;
+    const unsubscribe = window.electronAPI.onLibraryChanged(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        handleGameUpdateRef.current?.();
+      }, 300);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, []);
 
   const handleTogglePinned = async (game) => {
     if (!window.electronAPI || !window.electronAPI.updateGamePinned) return;

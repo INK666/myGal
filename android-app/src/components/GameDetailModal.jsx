@@ -19,7 +19,7 @@ import {
 import { api } from '../api/client';
 import { useServer } from '../contexts/ServerContext';
 import CoverImage from './CoverImage';
-import { saveCoverBlob, updateGameInCache, compressImageBlob } from '../utils/cacheStorage';
+import { saveCoverBlob, updateGameInCache, compressImageBlob, parseTimestamp } from '../utils/cacheStorage';
 import { scrapeGameCoverLocally } from '../utils/mobileScraper';
 import {
   enqueueOfflineChange,
@@ -60,7 +60,7 @@ export default function GameDetailModal({
       }
       return detail.coverUrl;
     }
-    const version = detail.updatedAt ? new Date(detail.updatedAt).getTime() : '';
+    const version = parseTimestamp(detail.updatedAt);
     const vParam = version ? `&v=${version}` : '';
     return `${cleanServerUrl}/api/covers/${detail.id}?token=${encodeURIComponent(token || '')}${vParam}`;
   };
@@ -71,6 +71,7 @@ export default function GameDetailModal({
     setDetail(game);
     setEditingAlias(false);
     setAliasInput(game.alias || '');
+    setTagSearch('');
     // 联网时拉取最新详情 (若本地有未推送的修改，优先保留未推送的最新修改)
     if (connected) {
       api.getGameDetail(game.id)
@@ -164,18 +165,28 @@ export default function GameDetailModal({
 
       const nowIso = new Date().toISOString();
       const nowTs = Date.now();
+      let syncedVersion = nowTs;
+      let syncedUpdatedAt = nowIso;
 
-      // 1. 本地 IndexedDB 立即保存轻量封面
+      // 1. 本地 IndexedDB 立即保存封面 (保留 600x900，避免离线重传时二次压缩变糊)
       if (serverUrl) {
-        await saveCoverBlob(serverUrl, detail.id, compressedBlob, nowTs, token);
+        await saveCoverBlob(serverUrl, detail.id, compressedBlob, nowTs, token, { skipCompress: true });
         await updateGameInCache(serverUrl, detail.id, { hasCover: true, updatedAt: nowIso }, token);
       }
 
       // 2. 在线直接推送到 PC，离线排入待同步队列
       if (connected) {
         try {
-          await api.uploadGameCover(detail.id, dataUrl);
+          const uploadRes = await api.uploadGameCover(detail.id, dataUrl);
           removePendingChangeForField(serverUrl, detail.id, 'cover');
+          if (uploadRes?.version || uploadRes?.updatedAt) {
+            syncedVersion = uploadRes.version || nowTs;
+            syncedUpdatedAt = uploadRes.updatedAt || nowIso;
+            if (serverUrl) {
+              await saveCoverBlob(serverUrl, detail.id, compressedBlob, syncedVersion, token, { skipCompress: true });
+              await updateGameInCache(serverUrl, detail.id, { hasCover: true, updatedAt: syncedUpdatedAt }, token);
+            }
+          }
         } catch (uploadErr) {
           enqueueOfflineChange(serverUrl, {
             gameId: detail.id,
@@ -198,8 +209,8 @@ export default function GameDetailModal({
       const updated = {
         ...detail,
         hasCover: true,
-        updatedAt: nowIso,
-        coverUrl: cleanServerUrl ? `${cleanServerUrl}/api/covers/${detail.id}?v=${nowTs}` : null
+        updatedAt: syncedUpdatedAt,
+        coverUrl: cleanServerUrl ? `${cleanServerUrl}/api/covers/${detail.id}?v=${syncedVersion}` : null
       };
 
       setDetail(updated);
@@ -317,10 +328,12 @@ export default function GameDetailModal({
       if (res?.success && res.blob) {
         const nowIso = new Date().toISOString();
         const nowTs = Date.now();
+        let syncedVersion = nowTs;
+        let syncedUpdatedAt = nowIso;
 
-        // 1. 保存到手机本地 IndexedDB
+        // 1. 保存到手机本地 IndexedDB (保留 600x900，避免离线重传时二次压缩变糊)
         if (serverUrl) {
-          await saveCoverBlob(serverUrl, detail.id, res.blob, nowTs, token);
+          await saveCoverBlob(serverUrl, detail.id, res.blob, nowTs, token, { skipCompress: true });
           await updateGameInCache(serverUrl, detail.id, {
             hasCover: true,
             updatedAt: nowIso
@@ -337,8 +350,19 @@ export default function GameDetailModal({
             });
             reader.readAsDataURL(res.blob);
             const dataUrl = await dataUrlPromise;
-            await api.uploadGameCover(detail.id, dataUrl);
+            const uploadRes = await api.uploadGameCover(detail.id, dataUrl);
             removePendingChangeForField(serverUrl, detail.id, 'cover');
+            if (uploadRes?.version || uploadRes?.updatedAt) {
+              syncedVersion = uploadRes.version || nowTs;
+              syncedUpdatedAt = uploadRes.updatedAt || nowIso;
+              if (serverUrl) {
+                await saveCoverBlob(serverUrl, detail.id, res.blob, syncedVersion, token, { skipCompress: true });
+                await updateGameInCache(serverUrl, detail.id, {
+                  hasCover: true,
+                  updatedAt: syncedUpdatedAt
+                }, token);
+              }
+            }
           } catch (uploadErr) {
             console.warn('[GameDetailModal] Upload cover to PC failed, queuing offline:', uploadErr);
             enqueueOfflineChange(serverUrl, {
@@ -363,8 +387,8 @@ export default function GameDetailModal({
         const updated = {
           ...detail,
           hasCover: true,
-          updatedAt: nowIso,
-          coverUrl: cleanServerUrl ? `${cleanServerUrl}/api/covers/${detail.id}?v=${nowTs}` : null
+          updatedAt: syncedUpdatedAt,
+          coverUrl: cleanServerUrl ? `${cleanServerUrl}/api/covers/${detail.id}?v=${syncedVersion}` : null
         };
         setDetail(updated);
         onUpdateGame(updated);
@@ -669,21 +693,56 @@ export default function GameDetailModal({
             {/* Add Tag Drawer */}
             {showTagSelector && (
               <div className="pt-3 border-t border-white/5 space-y-3">
-                <div className="text-xs text-gray-400 font-medium">从已有标签中选择：</div>
-                <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                  {allTags
-                    .filter((t) => !detail.tags?.includes(t.name))
-                    .map((t) => (
-                      <button
-                        key={t.id}
-                        onClick={() => handleAddTag(t.id)}
-                        className="px-2.5 py-1 rounded-xl text-xs bg-gray-850 hover:bg-indigo-900/40 text-gray-300 hover:text-indigo-200 border border-white/5 flex items-center gap-1.5 transition-all"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: t.color || '#6366f1' }} />
-                        <span>{t.name}</span>
-                      </button>
-                    ))}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs text-gray-400 font-medium shrink-0">从已有标签中选择：</div>
                 </div>
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={tagSearch}
+                    onChange={(e) => setTagSearch(e.target.value)}
+                    placeholder="搜索标签..."
+                    className="w-full bg-gray-900/80 border border-white/10 rounded-xl px-3 py-1.5 pr-8 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  />
+                  {tagSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setTagSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-gray-500 hover:text-gray-300"
+                      title="清除搜索"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {(() => {
+                  const keyword = tagSearch.trim().toLowerCase();
+                  const availableTags = allTags.filter((t) => !detail.tags?.includes(t.name));
+                  const filteredTags = keyword
+                    ? availableTags.filter((t) => String(t?.name || '').toLowerCase().includes(keyword))
+                    : availableTags;
+                  if (filteredTags.length === 0) {
+                    return (
+                      <div className="text-xs text-gray-500 py-1">
+                        {keyword ? `未找到包含「${tagSearch.trim()}」的可选标签` : '已添加所有现有标签'}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                      {filteredTags.map((t) => (
+                        <button
+                          key={t.id}
+                          onClick={() => handleAddTag(t.id)}
+                          className="px-2.5 py-1 rounded-xl text-xs bg-gray-850 hover:bg-indigo-900/40 text-gray-300 hover:text-indigo-200 border border-white/5 flex items-center gap-1.5 transition-all"
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: t.color || '#6366f1' }} />
+                          <span>{t.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
 
                 {/* Create New Tag */}
                 <div className="flex gap-2 items-center pt-2">

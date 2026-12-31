@@ -1,6 +1,7 @@
 const { app, BrowserWindow, dialog, ipcMain, shell, protocol, screen, desktopCapturer, net, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 const http = require('http');
 const os = require('os');
 const crypto = require('crypto');
@@ -140,11 +141,32 @@ const safeUnlinkBackground = (bgPath) => {
 const sanitizeFilenameComponent = (value) => {
   if (!value) return 'cover';
   const cleaned = String(value)
-    .replace(/[\x00-\x1F<>:"/\\|?*]/g, '_')
+    .replace(/[\x00-\x1F<>:"/\\|?*#%]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/[. ]+$/g, '');
   return cleaned || 'cover';
+};
+
+const parseSqliteTimestamp = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const s = String(value).trim();
+  if (!s) return null;
+  // SQLite CURRENT_TIMESTAMP 返回无时区 UTC 字符串 "YYYY-MM-DD HH:mm:ss"
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)
+    ? `${s.replace(' ', 'T')}Z`
+    : s;
+  const ts = Date.parse(normalized);
+  return Number.isFinite(ts) ? ts : null;
+};
+
+const notifyLibraryChanged = (detail = {}) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('library-changed', detail);
+    } catch {}
+  }
 };
 
 const parseRegexInput = (raw, defaultFlags = '') => {
@@ -2195,7 +2217,7 @@ const processGames = (games) => {
     
     return {
       ...game,
-      cover_path: validCoverPath ? `file:///${validCoverPath.replace(/\\/g, '/')}?t=${Date.now()}` : null,
+      cover_path: validCoverPath ? `${pathToFileURL(validCoverPath).href}?t=${Date.now()}` : null,
       tags: game.tags ? game.tags.split(',') : [],
       paths: Array.from(pathSet),
       root_path_ids: Array.from(rootPathIdSet).filter(Number.isFinite).sort((a, b) => a - b)
@@ -2410,7 +2432,7 @@ ipcMain.handle('update-game-cover', async (event, gameId, coverPath) => {
   }
   
   const ext = path.extname(coverPath);
-  const sanitizedName = game.name.replace(/[<>:"/\\|?*]/g, '_');
+  const sanitizedName = sanitizeFilenameComponent(game.name);
   const newFileName = `${gameId}_${sanitizedName}${ext || '.jpg'}`;
   const newCoverPath = path.join(coversDir, newFileName);
   
@@ -4054,7 +4076,7 @@ const sanitizeApiGame = (game, { exposeFullPath = false, baseUrl = '' } = {}) =>
   const tags = Array.isArray(game.tags) ? game.tags : [];
   const coverFilePath = resolveCoverFilePath(game.id, game.cover_path, game.path);
   const hasCover = !!coverFilePath;
-  const version = game.updated_at ? new Date(game.updated_at).getTime() : (game.imported_at ? new Date(game.imported_at).getTime() : '');
+  const version = parseSqliteTimestamp(game.updated_at) ?? parseSqliteTimestamp(game.imported_at) ?? '';
   const result = {
     id: game.id,
     name: game.name,
@@ -4758,6 +4780,7 @@ const handleApiRequest = async (req, res) => {
         }
         const stmt = db.prepare('INSERT INTO tags (name, color) VALUES (?, ?)');
         const result = stmt.run(name, color);
+        notifyLibraryChanged({ type: 'tags' });
         sendApiJson(res, 201, { success: true, data: { id: result.lastInsertRowid, name, color }, error: null });
         return;
       }
@@ -4776,12 +4799,14 @@ const handleApiRequest = async (req, res) => {
         }
         const stmt = db.prepare('UPDATE tags SET name = ?, color = ? WHERE id = ?');
         stmt.run(name, color, tagId);
+        notifyLibraryChanged({ type: 'tags' });
         sendApiJson(res, 200, { success: true, data: { id: tagId, name, color }, error: null });
         return;
       }
       if (req.method === 'DELETE') {
         db.prepare('DELETE FROM tags WHERE id = ?').run(tagId);
         db.prepare('DELETE FROM game_tags WHERE tag_id = ?').run(tagId);
+        notifyLibraryChanged({ type: 'tags' });
         sendApiJson(res, 200, { success: true, error: null });
         return;
       }
@@ -4863,6 +4888,7 @@ const handleApiRequest = async (req, res) => {
         console.warn('[library-refresh] 扫描失败:', err?.message || err);
       }
       if (result?.success) {
+        notifyLibraryChanged({ type: 'refresh' });
         sendApiJson(res, 200, {
           success: true,
           data: { imported: result.imported || 0, deleted: result.deleted || 0 },
@@ -4907,6 +4933,7 @@ const handleApiRequest = async (req, res) => {
       const normalized = String(body.alias ?? '').trim();
       const value = normalized ? normalized : null;
       db.prepare('UPDATE games SET alias = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(value, gameId);
+      notifyLibraryChanged({ type: 'alias', gameId });
       sendApiJson(res, 200, { success: true, data: { id: gameId, alias: value }, error: null });
       return;
     }
@@ -4918,6 +4945,7 @@ const handleApiRequest = async (req, res) => {
       const body = await readRequestBody(req);
       const value = body.pinned ? 1 : 0;
       db.prepare('UPDATE games SET pinned = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(value, gameId);
+      notifyLibraryChanged({ type: 'pinned', gameId });
       sendApiJson(res, 200, { success: true, data: { id: gameId, pinned: !!value }, error: null });
       return;
     }
@@ -4928,8 +4956,9 @@ const handleApiRequest = async (req, res) => {
       const gameId = Number.parseInt(gameTagsMatch[1], 10);
       const body = await readRequestBody(req);
       let tagId = Number.parseInt(String(body.tagId ?? ''), 10);
-      if (!Number.isFinite(tagId) && body.name) {
-        tagId = ensureTagIdByName(String(body.name).trim());
+      const tagNameInput = String(body.name ?? body.tagName ?? '').trim();
+      if (!Number.isFinite(tagId) && tagNameInput) {
+        tagId = ensureTagIdByName(tagNameInput);
       }
       if (Number.isFinite(tagId) && tagId > 0) {
         db.prepare('INSERT OR IGNORE INTO game_tags (game_id, tag_id) VALUES (?, ?)').run(gameId, tagId);
@@ -4938,6 +4967,7 @@ const handleApiRequest = async (req, res) => {
           JOIN game_tags gt ON t.id = gt.tag_id
           WHERE gt.game_id = ?
         `).all(gameId);
+        notifyLibraryChanged({ type: 'tags', gameId });
         sendApiJson(res, 200, { success: true, data: { id: gameId, tags }, error: null });
         return;
       }
@@ -4956,6 +4986,7 @@ const handleApiRequest = async (req, res) => {
         JOIN game_tags gt ON t.id = gt.tag_id
         WHERE gt.game_id = ?
       `).all(gameId);
+      notifyLibraryChanged({ type: 'tags', gameId });
       sendApiJson(res, 200, { success: true, data: { id: gameId, tags }, error: null });
       return;
     }
@@ -4966,6 +4997,7 @@ const handleApiRequest = async (req, res) => {
       const gameId = Number.parseInt(scrapeMatch[1], 10);
       const scrapeResult = await scrapeGameCoverCore(gameId);
       if (scrapeResult.success) {
+        notifyLibraryChanged({ type: 'cover', gameId });
         sendApiJson(res, 200, { success: true, data: scrapeResult, error: null });
       } else {
         sendApiJson(res, 200, { success: false, data: scrapeResult, error: scrapeResult.error || '刮削封面失败' });
@@ -5003,23 +5035,52 @@ const handleApiRequest = async (req, res) => {
           sendApiError(res, 400, '图片数据解析失败');
           return;
         }
+        // 使用 sharp 校验图片有效性并统一转为规范 JPEG（与 PC 端刮削一致）
+        let outBuffer = buffer;
+        let outExt = ext;
+        try {
+          const meta = await sharp(buffer).metadata();
+          if (!meta || !meta.width || !meta.height) {
+            sendApiError(res, 400, '无效的图片文件');
+            return;
+          }
+          if (meta.format !== 'gif') {
+            outBuffer = await sharp(buffer).resize(600, 900, { fit: 'cover', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer();
+            outExt = '.jpg';
+          }
+        } catch (imgErr) {
+          sendApiError(res, 400, '无效的图片数据: ' + (imgErr?.message || String(imgErr)));
+          return;
+        }
+
         const coversDir = getCoversDir();
         if (!fs.existsSync(coversDir)) {
           fs.mkdirSync(coversDir, { recursive: true });
         }
-        safeUnlinkCover(game.cover_path, gameId);
-        const sanitizedName = game.name.replace(/[<>:"/\\|?*]/g, '_');
-        const newFileName = `${gameId}_${sanitizedName}_custom_${Date.now()}${ext}`;
+        const sanitizedName = sanitizeFilenameComponent(game.name);
+        const newFileName = `${gameId}_${sanitizedName}_custom_${Date.now()}${outExt}`;
         const newCoverPath = path.join(coversDir, newFileName);
-        fs.writeFileSync(newCoverPath, buffer);
 
+        // 先写新文件再更新数据库，最后才删旧封面，避免中途失败丢失原封面
+        fs.writeFileSync(newCoverPath, outBuffer);
         db.prepare('UPDATE games SET cover_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newCoverPath, gameId);
+        const oldCoverPath = game.cover_path;
+        if (oldCoverPath && oldCoverPath !== newCoverPath) {
+          safeUnlinkCover(oldCoverPath, gameId);
+        }
+
+        const updatedRow = db.prepare('SELECT updated_at FROM games WHERE id = ?').get(gameId);
+        const updatedAt = updatedRow?.updated_at || null;
+        const version = parseSqliteTimestamp(updatedAt) ?? Date.now();
+        notifyLibraryChanged({ type: 'cover', gameId });
         sendApiJson(res, 200, {
           success: true,
           data: {
             id: gameId,
             coverPath: newCoverPath,
-            coverUrl: `${baseUrl}/api/covers/${gameId}?v=${Date.now()}`
+            updatedAt,
+            version,
+            coverUrl: `${baseUrl}/api/covers/${gameId}?v=${version}`
           },
           error: null
         });
